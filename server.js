@@ -5,98 +5,78 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
-
-if (existsSync(path.join(ROOT, '.env'))) {
-  const raw = await readFile(path.join(ROOT, '.env'), 'utf8');
-  for (const line of raw.split(/\r?\n/)) {
-    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
-    if (m && !process.env[m[1]]) {
-      process.env[m[1]] = m[2].replace(/^(['"])(.*)\1$/, '$2');
-    }
-  }
-}
-
 const PORT = Number(process.env.PORT || 3000);
-const TIMEZONE = process.env.TIMEZONE || 'Europe/Berlin';
 
 const SPORTS = {
   football: {
     base: 'https://v3.football.api-sports.io',
     key: process.env.API_SPORTS_KEY_FOOTBALL || process.env.API_SPORTS_KEY,
-    path: 'fixtures',
+    endpoint: 'fixtures',
     final: ['FT', 'AET', 'PEN']
   },
   basketball: {
     base: 'https://v1.basketball.api-sports.io',
     key: process.env.API_SPORTS_KEY_BASKETBALL || process.env.API_SPORTS_KEY,
-    path: 'games',
+    endpoint: 'games',
     final: ['FT', 'AOT']
   },
   hockey: {
     base: 'https://v1.hockey.api-sports.io',
     key: process.env.API_SPORTS_KEY_HOCKEY || process.env.API_SPORTS_KEY,
-    path: 'games',
+    endpoint: 'games',
     final: ['FT', 'AOT', 'AP']
   }
 };
 
 const cache = new Map();
-const TTL = 6 * 60 * 60 * 1000;
+const CACHE_TTL = 15 * 60 * 1000;
 
-function send(res, status, body, type = 'application/json; charset=utf-8') {
+function send(res, status, data) {
   res.writeHead(status, {
-    'content-type': type,
-    'cache-control': 'no-store'
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store'
   });
-  res.end(type.startsWith('application/json') ? JSON.stringify(body) : body);
-}
-
-function addDays(date, n) {
-  const d = new Date(`${date}T12:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + n);
-  return d.toISOString().slice(0, 10);
+  res.end(JSON.stringify(data));
 }
 
 function normalize(sport, item) {
   if (sport === 'football') {
-    const f = item.fixture || {};
-    const t = item.teams || {};
-    const g = item.goals || {};
-    const l = item.league || {};
+    const fixture = item.fixture || {};
+    const teams = item.teams || {};
+    const league = item.league || {};
+    const goals = item.goals || {};
 
     return {
-      id: f.id,
+      id: fixture.id,
       sport,
-      date: f.date,
-      status: f.status?.short || 'NS',
+      date: fixture.date,
+      status: fixture.status?.short || 'NS',
       league: {
-        id: l.id,
-        name: l.name,
-        country: l.country,
-        logo: l.logo
+        id: league.id,
+        name: league.name,
+        country: league.country,
+        logo: league.logo
       },
-      home: {
-        id: t.home?.id,
-        name: t.home?.name,
-        logo: t.home?.logo
-      },
-      away: {
-        id: t.away?.id,
-        name: t.away?.name,
-        logo: t.away?.logo
-      },
+      home: teams.home,
+      away: teams.away,
       score: {
-        home: g.home,
-        away: g.away
+        home: goals.home,
+        away: goals.away
       },
-      finished: SPORTS.football.final.includes(f.status?.short)
+      finished: SPORTS.football.final.includes(
+        fixture.status?.short
+      )
     };
   }
 
   const league = item.league || {};
   const teams = item.teams || {};
   const scores = item.scores || {};
-  const status = item.status?.short || item.status?.code || 'NS';
+
+  const status =
+    item.status?.short ||
+    item.status?.code ||
+    'NS';
 
   return {
     id: item.id,
@@ -109,9 +89,140 @@ function normalize(sport, item) {
       country: league.country,
       logo: league.logo
     },
-    home: {
-      id: teams.home?.id,
-      name: teams.home?.name,
-      logo: teams.home?.logo
+    home: teams.home,
+    away: teams.away,
+    score: scores,
+    finished: SPORTS[sport].final.includes(status)
+  };
+}
+
+async function getFixtures(sport, date) {
+  const config = SPORTS[sport];
+
+  if (!config) {
+    throw new Error('Unsupported sport');
+  }
+
+  if (!config.key) {
+    throw new Error(`API key for ${sport} is not configured`);
+  }
+
+  const cacheKey = `${sport}:${date}`;
+  const cached = cache.get(cacheKey);
+
+  if (cached && Date.now() - cached.time < CACHE_TTL) {
+    return cached.data;
+  }
+
+  const url = new URL(
+    `${config.base}/${config.endpoint}`
+  );
+
+  url.searchParams.set('date', date);
+
+  const response = await fetch(url, {
+    headers: {
+      'x-apisports-key': config.key
     },
-    away
+    signal: AbortSignal.timeout(15000)
+  });
+
+  if (!response.ok) {
+    throw new Error(`Sports API error: ${response.status}`);
+  }
+
+  const result = await response.json();
+
+  if (result.errors && Object.keys(result.errors).length) {
+    throw new Error('Sports API returned an error');
+  }
+
+  const fixtures = (result.response || []).map(
+    item => normalize(sport, item)
+  );
+
+  cache.set(cacheKey, {
+    time: Date.now(),
+    data: fixtures
+  });
+
+  return fixtures;
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(
+      req.url,
+      `http://${req.headers.host || 'localhost'}`
+    );
+
+    if (req.method !== 'GET') {
+      return send(res, 405, {
+        error: 'Method not allowed'
+      });
+    }
+
+    if (url.pathname === '/api/health') {
+      return send(res, 200, {
+        status: 'ok',
+        app: 'TIBET',
+        sports: Object.keys(SPORTS)
+      });
+    }
+
+    if (url.pathname === '/api/fixtures') {
+      const sport = url.searchParams.get('sport');
+      const date = url.searchParams.get('date');
+
+      if (!SPORTS[sport]) {
+        return send(res, 400, {
+          error: 'Invalid sport'
+        });
+      }
+
+      if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        return send(res, 400, {
+          error: 'A valid date is required (YYYY-MM-DD)'
+        });
+      }
+
+      const fixtures = await getFixtures(sport, date);
+
+      return send(res, 200, {
+        sport,
+        date,
+        count: fixtures.length,
+        fixtures
+      });
+    }
+
+    if (url.pathname === '/' || url.pathname === '/index.html') {
+      const html = await readFile(
+        path.join(ROOT, 'index.html'),
+        'utf8'
+      );
+
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8'
+      });
+
+      return res.end(html);
+    }
+
+    return send(res, 404, {
+      error: 'Not found'
+    });
+
+  } catch (error) {
+    console.error(error.message);
+
+    return send(res, 500, {
+      error: 'Server error',
+      message: error.message
+    });
+  }
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`TIBET server running on port ${PORT}`);
+});
