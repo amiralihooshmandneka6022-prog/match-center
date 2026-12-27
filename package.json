@@ -2,13 +2,9 @@
   "name": "match-center",
   "version": "1.0.0",
   "description": "Sports Match Center Backend",
+  "type": "module",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
-  },
-  "dependencies": {
-    "express": "^4.21.2",
-    "dotenv": "^16.4.7",
-    "cors": "^2.8.5"
   }
 }
