@@ -1,10 +1,14 @@
 {
-  "name": "match-center",
+  "name": "tibet-match-center",
   "version": "1.0.0",
-  "description": "Sports Match Center Backend",
+  "private": true,
+  "description": "TIBET Sports Prediction Platform",
   "type": "module",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
