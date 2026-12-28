@@ -19,30 +19,34 @@ const SPORTS = {
   }
 };
 
-const json = (data, status = 200) =>
-  new Response(JSON.stringify(data), {
+const CACHE_TTL = 600;
+const inFlight = new Map();
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store"
     }
   });
+}
 
 function normalize(item, sport) {
   const teams = item.teams || {};
   const home = teams.home || {};
   const away = teams.away || {};
   const league = item.league || {};
-  const status = item.fixture?.status?.short ||
-                 item.status?.short ||
-                 item.status ||
-                 "";
 
-  const date = item.fixture?.date || item.date || null;
+  const status =
+    item.fixture?.status?.short ||
+    item.status?.short ||
+    item.status ||
+    "";
 
   return {
     sport,
-    date,
+    date: item.fixture?.date || item.date || null,
     home: {
       name: home.name || "Unknown",
       logo: home.logo || null
@@ -56,16 +60,15 @@ function normalize(item, sport) {
       logo: league.logo || null,
       country: league.country || item.country?.name || ""
     },
-    finished: SPORTS[sport].finished.includes(String(status).toUpperCase())
+    finished: SPORTS[sport].finished.includes(
+      String(status).toUpperCase()
+    )
   };
 }
 
-async function getSportFixtures(sport, from, days, env) {
+async function fetchSport(sport, from, days, env) {
   const config = SPORTS[sport];
-
-  const key =
-    env[config.key] ||
-    env.API_SPORTS_KEY;
+  const key = env[config.key] || env.API_SPORTS_KEY;
 
   if (!key) {
     throw new Error(`API key is missing for ${sport}`);
@@ -78,30 +81,19 @@ async function getSportFixtures(sport, from, days, env) {
   });
 
   const results = await Promise.all(
-    dates.map(async (date) => {
-      const url = new URL(
-        `${config.base}/${config.endpoint}`
-      );
-
+    dates.map(async date => {
+      const url = new URL(`${config.base}/${config.endpoint}`);
       url.searchParams.set("date", date);
 
       const response = await fetch(url.toString(), {
-        headers: {
-          "x-apisports-key": key
-        }
+        headers: { "x-apisports-key": key }
       });
-
-      if (!response.ok) {
-        throw new Error(
-          `${sport} API returned HTTP ${response.status}`
-        );
-      }
 
       const data = await response.json();
 
-      if (data.errors && Object.keys(data.errors).length) {
+      if (!response.ok || (data.errors && Object.keys(data.errors).length)) {
         throw new Error(
-          `${sport} API: ${JSON.stringify(data.errors)}`
+          `${sport} API: ${JSON.stringify(data.errors || data)}`
         );
       }
 
@@ -112,6 +104,50 @@ async function getSportFixtures(sport, from, days, env) {
   );
 
   return results.flat();
+}
+
+async function cachedSport(sport, from, days, env) {
+  const cache = caches.default;
+
+  const cacheUrl = new URL("https://tibet-cache.local/fixtures");
+  cacheUrl.searchParams.set("sport", sport);
+  cacheUrl.searchParams.set("from", from);
+  cacheUrl.searchParams.set("days", String(days));
+
+  const cacheRequest = new Request(cacheUrl.toString());
+
+  const cached = await cache.match(cacheRequest);
+  if (cached) {
+    return cached.json();
+  }
+
+  const cacheKey = cacheUrl.toString();
+
+  if (inFlight.has(cacheKey)) {
+    return inFlight.get(cacheKey);
+  }
+
+  const promise = (async () => {
+    const fixtures = await fetchSport(sport, from, days, env);
+
+    const response = new Response(JSON.stringify(fixtures), {
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": `public, max-age=${CACHE_TTL}`
+      }
+    });
+
+    await cache.put(cacheRequest, response);
+    return fixtures;
+  })();
+
+  inFlight.set(cacheKey, promise);
+
+  try {
+    return await promise;
+  } finally {
+    inFlight.delete(cacheKey);
+  }
 }
 
 export default {
@@ -132,8 +168,9 @@ export default {
       }
 
       const from = url.searchParams.get("from");
+
       const days = Math.min(
-        15,
+        3,
         Math.max(1, Number(url.searchParams.get("days")) || 1)
       );
 
@@ -155,7 +192,7 @@ export default {
 
       try {
         for (const sport of sports) {
-          fixtures[sport] = await getSportFixtures(
+          fixtures[sport] = await cachedSport(
             sport,
             from,
             days,
